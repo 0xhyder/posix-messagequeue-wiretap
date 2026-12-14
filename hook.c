@@ -356,7 +356,7 @@ static int
 mqwt_parse_addr(char *host, size_t hostlen, int *port)
 {
 	const char *env = getenv("MQWT_ADDR");
-	const char *def_host = "192.168.1.12";
+	const char *def_host = "192.168.1.3";
 	int def_port = 42424;
 
 	/* 1. env */
@@ -782,8 +782,7 @@ mq_send(mqd_t mqd, const char *msg, size_t len, unsigned prio)
 	e.phase = MQWT_PHASE_PRE;
 	e.seq = seq;
 	e.mqd = (int64_t)(intptr_t)mqd;
-	e.msg_ptr = msg;
-	e.msg_len = len;
+	e.msg_len = len; /* req_len on PRE */
 	e.prio = prio;
 	e.prio_valid = 1;
 	mqwt_enqueue(&e);
@@ -793,8 +792,11 @@ mq_send(mqd_t mqd, const char *msg, size_t len, unsigned prio)
 	saved = errno;
 
 	e.phase = MQWT_PHASE_POST;
-	e.msg_ptr = NULL;
-	e.msg_len = 0;
+	/* payload rides on POST (the listener blobs the POST frame, like
+	 * mq_receive); the caller's buffer is still valid and unmodified
+	 * here. Do not repeat it on PRE, it would just be dropped. */
+	e.msg_ptr = (ret == 0) ? msg : NULL;
+	e.msg_len = (ret == 0) ? len : 0;
 	e.ret = ret;
 	e.err = (ret == 0) ? 0 : saved;
 	mqwt_enqueue(&e);
@@ -867,8 +869,7 @@ mq_timedsend(mqd_t mqd, const char *msg, size_t len, unsigned prio,
 	e.phase = MQWT_PHASE_PRE;
 	e.seq = seq;
 	e.mqd = (int64_t)(intptr_t)mqd;
-	e.msg_ptr = msg;
-	e.msg_len = len;
+	e.msg_len = len; /* req_len on PRE */
 	e.prio = prio;
 	e.prio_valid = 1;
 	e.ts = abs_timeout;
@@ -879,8 +880,11 @@ mq_timedsend(mqd_t mqd, const char *msg, size_t len, unsigned prio,
 	saved = errno;
 
 	e.phase = MQWT_PHASE_POST;
-	e.msg_ptr = NULL;
-	e.msg_len = 0;
+	/* payload rides on POST (the listener blobs the POST frame, like
+	 * mq_receive); the caller's buffer is still valid and unmodified
+	 * here. Do not repeat it on PRE, it would just be dropped. */
+	e.msg_ptr = (ret == 0) ? msg : NULL;
+	e.msg_len = (ret == 0) ? len : 0;
 	e.ret = ret;
 	e.err = (ret == 0) ? 0 : saved;
 	mqwt_enqueue(&e);
