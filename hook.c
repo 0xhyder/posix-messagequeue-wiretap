@@ -55,6 +55,11 @@
 #define MQWT_BACKOFF_START_MS 250
 #define MQWT_BACKOFF_MAX_MS 1000
 
+/* UART wiretap: mirror reads/writes on this device into the same TCP stream */
+#ifndef MQWT_UART_DEV
+#define MQWT_UART_DEV "/dev/ttyS2"
+#endif
+
 /* ------------------------------------------------------------------ */
 /* static state                                                       */
 /* ------------------------------------------------------------------ */
@@ -77,6 +82,9 @@ static pthread_cond_t g_qcond = PTHREAD_COND_INITIALIZER;
 static pthread_t g_sender_tid;
 static int g_sender_started;
 static uint64_t g_dropped;
+
+/* fd of the watched UART in this process, -1 if not open */
+static int g_uart_fd = -1;
 
 /* seqs whose PRE frame was dropped: matching POST is dropped too */
 static uint32_t g_poison[MQWT_POISON_SLOTS];
@@ -356,7 +364,9 @@ static int
 mqwt_parse_addr(char *host, size_t hostlen, int *port)
 {
 	const char *env = getenv("MQWT_ADDR");
-	const char *def_host = "192.168.1.3";
+
+	const char *def_host = "192.168.1.7";
+
 	int def_port = 42424;
 
 	/* 1. env */
@@ -575,6 +585,7 @@ struct mqwt_evt {
 	uint32_t seq;
 	int64_t mqd;
 	const char *name; /* mq_open */
+	const char *mqd_name_override; /* non-mqueue hooks (e.g. UART dev) */
 	int oflag;
 	uint32_t mode;
 	const struct mq_attr *attr; /* mq_open */
@@ -621,6 +632,9 @@ mqwt_enqueue(const struct mqwt_evt *e)
 				f.attr_curmsgs = (int64_t)a.mq_curmsgs;
 			}
 		}
+	} else if (e->mqd_name_override) {
+		mqwt_copy_str(
+			f.mqd_name, sizeof(f.mqd_name), e->mqd_name_override);
 	} else {
 		mqwt_copy_str(f.mqd_name, sizeof(f.mqd_name), mqwt_map_get(e->mqd));
 		if (!f.mqd_name[0])
@@ -685,6 +699,149 @@ mqwt_enqueue(const struct mqwt_evt *e)
 
 	if (do_signal)
 		pthread_cond_signal(&g_qcond);
+}
+
+/* ------------------------------------------------------------------ */
+/* UART wiretap hooks: mirror read/write on /dev/ttyS2                 */
+/* ------------------------------------------------------------------ */
+
+typedef int (*mqwt_open_fn)(const char *, int, ...);
+typedef int (*mqwt_close_fn)(int);
+typedef ssize_t (*mqwt_read_fn)(int, void *, size_t);
+typedef ssize_t (*mqwt_write_fn)(int, const void *, size_t);
+typedef ssize_t (*mqwt_read_chk_fn)(int, void *, size_t, size_t);
+
+/* avoids double-tapping if glibc's __read_chk calls read via PLT */
+static __thread int g_uart_io_nest;
+
+static void
+mqwt_uart_tap(int fd, uint16_t func, const void *buf, size_t len)
+{
+	struct mqwt_evt e;
+
+	if (fd < 0 || fd != g_uart_fd || !buf || !len)
+		return;
+
+	memset(&e, 0, sizeof(e));
+	e.func = func;
+	e.phase = MQWT_PHASE_POST;
+	e.seq = __sync_add_and_fetch(&g_seq, 1u);
+	e.mqd = (int64_t)fd;
+	e.mqd_name_override = MQWT_UART_DEV;
+	e.msg_ptr = buf;
+	e.msg_len = len;
+	e.ret = (int64_t)len;
+	e.err = 0;
+	mqwt_enqueue(&e);
+}
+
+int
+open(const char *path, int flags, ...)
+{
+	static mqwt_open_fn real;
+	mode_t mode = 0;
+	int fd;
+
+	if (!real && !(real = (mqwt_open_fn)dlsym(RTLD_NEXT, "open"))) {
+		errno = ENOSYS;
+		return -1;
+	}
+	if (flags & O_CREAT) {
+		va_list ap;
+		va_start(ap, flags);
+		mode = va_arg(ap, mode_t);
+		va_end(ap);
+	}
+	fd = real(path, flags, mode);
+	if (fd >= 0 && strcmp(path, MQWT_UART_DEV) == 0)
+		g_uart_fd = fd;
+	return fd;
+}
+
+int
+close(int fd)
+{
+	static mqwt_close_fn real;
+	int rc;
+
+	if (!real && !(real = (mqwt_close_fn)dlsym(RTLD_NEXT, "close"))) {
+		errno = ENOSYS;
+		return -1;
+	}
+	rc = real(fd);
+	if (rc == 0 && fd == g_uart_fd)
+		g_uart_fd = -1;
+	return rc;
+}
+
+ssize_t
+write(int fd, const void *buf, size_t count)
+{
+	static mqwt_write_fn real;
+	ssize_t n;
+
+	if (!real && !(real = (mqwt_write_fn)dlsym(RTLD_NEXT, "write"))) {
+		errno = ENOSYS;
+		return -1;
+	}
+	n = real(fd, buf, count);
+	if (n > 0 && fd == g_uart_fd && g_uart_io_nest == 0) {
+		int saved = errno;
+		g_uart_io_nest++;
+		mqwt_uart_tap(fd, MQWT_FN_UART_TX, buf, (size_t)n);
+		g_uart_io_nest--;
+		errno = saved;
+	}
+	return n;
+}
+
+ssize_t
+read(int fd, void *buf, size_t count)
+{
+	static mqwt_read_fn real;
+	ssize_t n;
+	int outer;
+
+	if (!real && !(real = (mqwt_read_fn)dlsym(RTLD_NEXT, "read"))) {
+		errno = ENOSYS;
+		return -1;
+	}
+	outer = (g_uart_io_nest == 0);
+	g_uart_io_nest++;
+	n = real(fd, buf, count);
+	g_uart_io_nest--;
+	if (outer && n > 0 && fd == g_uart_fd) {
+		int saved = errno;
+		g_uart_io_nest++;
+		mqwt_uart_tap(fd, MQWT_FN_UART_RX, buf, (size_t)n);
+		g_uart_io_nest--;
+		errno = saved;
+	}
+	return n;
+}
+
+ssize_t
+__read_chk(int fd, void *buf, size_t nbytes, size_t buflen)
+{
+	static mqwt_read_chk_fn real;
+	ssize_t n;
+
+	if (!real &&
+		!(real = (mqwt_read_chk_fn)dlsym(RTLD_NEXT, "__read_chk"))) {
+		errno = ENOSYS;
+		return -1;
+	}
+	g_uart_io_nest++;
+	n = real(fd, buf, nbytes, buflen);
+	g_uart_io_nest--;
+	if (n > 0 && fd == g_uart_fd) {
+		int saved = errno;
+		g_uart_io_nest++;
+		mqwt_uart_tap(fd, MQWT_FN_UART_RX, buf, (size_t)n);
+		g_uart_io_nest--;
+		errno = saved;
+	}
+	return n;
 }
 
 /* ------------------------------------------------------------------ */

@@ -61,6 +61,10 @@ func_name(uint16_t f)
 		return "mq_timedsend";
 	case MQWT_FN_MQ_TIMEDRECEIVE:
 		return "mq_timedreceive";
+	case MQWT_FN_UART_RX:
+		return "uart_rx";
+	case MQWT_FN_UART_TX:
+		return "uart_tx";
 	default:
 		return "?";
 	}
@@ -131,6 +135,7 @@ static pthread_mutex_t g_db_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static sqlite3_stmt *g_ins_call;
 static sqlite3_stmt *g_ins_timeout;
+static sqlite3_stmt *g_ins_uart;
 
 static const char SQL_SCHEMA[] =
 	"PRAGMA journal_mode=WAL;"
@@ -157,7 +162,14 @@ static const char SQL_SCHEMA[] =
 	"  count INTEGER, errno INTEGER,"
 	"  pid INTEGER, tid INTEGER, exe TEXT, func TEXT,"
 	"  mqd INTEGER, mq TEXT);"
-	"CREATE INDEX IF NOT EXISTS idx_timeouts_mq ON timeouts(mq);";
+	"CREATE INDEX IF NOT EXISTS idx_timeouts_mq ON timeouts(mq);"
+	"CREATE TABLE IF NOT EXISTS uart ("
+	"  id INTEGER PRIMARY KEY,"
+	"  t TEXT NOT NULL, epoch INTEGER NOT NULL,"
+	"  pid INTEGER, tid INTEGER, seq INTEGER,"
+	"  exe TEXT, fun TEXT, dir TEXT, fd INTEGER, dev TEXT,"
+	"  len INTEGER, payload BLOB);"
+	"CREATE INDEX IF NOT EXISTS idx_uart_dir ON uart(dir);";
 
 static const char SQL_INS_CALL[] =
 	"INSERT INTO calls(t,epoch,pid,tid,seq,exe,func,mqd,mq,oflag,mode,"
@@ -170,6 +182,10 @@ static const char SQL_INS_TIMEOUT[] =
 	"INSERT INTO timeouts(t,epoch,count,errno,pid,tid,exe,func,mqd,mq)"
 	" VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10);";
 
+static const char SQL_INS_UART[] =
+	"INSERT INTO uart(t,epoch,pid,tid,seq,exe,fun,dir,fd,dev,len,payload)"
+	" VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12);";
+
 static void
 iso_time(char *buf, size_t n, time_t t)
 {
@@ -177,6 +193,46 @@ iso_time(char *buf, size_t n, time_t t)
 
 	gmtime_r(&t, &tm);
 	strftime(buf, n, "%Y-%m-%dT%H:%M:%SZ", &tm);
+}
+
+static const char *
+uart_fun_name(uint16_t func)
+{
+	if (func == MQWT_FN_UART_RX)
+		return "read";
+	if (func == MQWT_FN_UART_TX)
+		return "write";
+	return "?";
+}
+
+/* add the fun column to uart tables created before it existed */
+static void
+db_migrate_uart_fun(void)
+{
+	sqlite3_stmt *st = NULL;
+	int has_fun = 0;
+
+	if (sqlite3_prepare_v2(g_db, "PRAGMA table_info(uart);", -1, &st, NULL) ==
+		SQLITE_OK) {
+		while (sqlite3_step(st) == SQLITE_ROW) {
+			const unsigned char *col = sqlite3_column_text(st, 1);
+			if (col && strcmp((const char *)col, "fun") == 0) {
+				has_fun = 1;
+				break;
+			}
+		}
+		sqlite3_finalize(st);
+	}
+	if (has_fun)
+		return;
+	if (sqlite3_exec(g_db, "ALTER TABLE uart ADD COLUMN fun TEXT;", NULL, NULL,
+			NULL) != SQLITE_OK)
+		return;
+	sqlite3_exec(g_db,
+		"UPDATE uart SET fun = CASE dir "
+		"WHEN 'uart_rx' THEN 'read' WHEN 'uart_tx' THEN 'write' END "
+		"WHERE fun IS NULL;",
+		NULL, NULL, NULL);
 }
 
 static int
@@ -197,8 +253,13 @@ db_open(void)
 		fprintf(stderr, "sqlite schema: %s\n", sqlite3_errmsg(g_db));
 		return -1;
 	}
+	db_migrate_uart_fun();
+	sqlite3_exec(g_db,
+		"CREATE INDEX IF NOT EXISTS idx_uart_fun ON uart(fun);", NULL, NULL,
+		NULL);
 	sqlite3_prepare_v2(g_db, SQL_INS_CALL, -1, &g_ins_call, NULL);
 	sqlite3_prepare_v2(g_db, SQL_INS_TIMEOUT, -1, &g_ins_timeout, NULL);
+	sqlite3_prepare_v2(g_db, SQL_INS_UART, -1, &g_ins_uart, NULL);
 	return 0;
 }
 
@@ -246,6 +307,46 @@ db_call(struct callrec *pre, mqwt_frame_t *post, const unsigned char *payload)
 
 	if (sqlite3_step(st) != SQLITE_DONE)
 		fprintf(stderr, "sqlite insert call: %s\n", sqlite3_errmsg(g_db));
+	sqlite3_reset(st);
+	sqlite3_clear_bindings(st);
+}
+
+static int
+is_uart_func(uint16_t f)
+{
+	return f == MQWT_FN_UART_RX || f == MQWT_FN_UART_TX;
+}
+
+/* insert one UART chunk; caller holds g_db_mutex */
+static void
+db_uart(mqwt_frame_t *f, const unsigned char *payload, size_t plen)
+{
+	sqlite3_stmt *st = g_ins_uart;
+	char tbuf[32];
+	time_t now = time(NULL);
+
+	if (!st)
+		return;
+	iso_time(tbuf, sizeof(tbuf), now);
+
+	sqlite3_bind_text(st, 1, tbuf, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(st, 2, (sqlite3_int64)now);
+	sqlite3_bind_int(st, 3, (int)f->pid);
+	sqlite3_bind_int(st, 4, (int)f->tid);
+	sqlite3_bind_int64(st, 5, (sqlite3_int64)f->seq);
+	sqlite3_bind_text(st, 6, f->name, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_text(st, 7, uart_fun_name(f->func), -1, SQLITE_STATIC);
+	sqlite3_bind_text(st, 8, func_name(f->func), -1, SQLITE_STATIC);
+	sqlite3_bind_int64(st, 9, (sqlite3_int64)f->mqd);
+	sqlite3_bind_text(st, 10, f->mqd_name, -1, SQLITE_TRANSIENT);
+	sqlite3_bind_int64(st, 11, (sqlite3_int64)plen);
+	if (plen > 0 && plen <= MAX_PAYLOAD)
+		sqlite3_bind_blob(st, 12, payload, (int)plen, SQLITE_STATIC);
+	else
+		sqlite3_bind_null(st, 12);
+
+	if (sqlite3_step(st) != SQLITE_DONE)
+		fprintf(stderr, "sqlite insert uart: %s\n", sqlite3_errmsg(g_db));
 	sqlite3_reset(st);
 	sqlite3_clear_bindings(st);
 }
@@ -446,6 +547,27 @@ handle(int fd)
 		}
 		pid = f.pid;
 		now = time(NULL);
+
+		/* UART wiretap frames go to their own table, never into calls */
+		if (is_uart_func(f.func)) {
+			if (f.phase == MQWT_PHASE_PRE)
+				continue;
+			pthread_mutex_lock(&g_db_mutex);
+			db_uart(&f, payload, (size_t)plen);
+			pthread_mutex_unlock(&g_db_mutex);
+
+			printf("[%llu] %s fun=%s pid=%u tid=%u fd=%lld dev='%s' len=%llu\n",
+				(unsigned long long)f.seq, func_name(f.func),
+				uart_fun_name(f.func), f.pid, f.tid, (long long)f.mqd,
+				f.mqd_name, (unsigned long long)plen);
+			if (plen) {
+				printf("  data:\n");
+				hexdump(stdout, payload, (size_t)plen);
+			}
+			printf("\n");
+			fflush(stdout);
+			continue;
+		}
 
 		if (f.phase == MQWT_PHASE_PRE) {
 			call_store(&f);
